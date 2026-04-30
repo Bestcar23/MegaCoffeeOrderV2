@@ -7,11 +7,8 @@ import {
   collection,
   deleteDoc,
   doc,
-  getDocs,
   onSnapshot,
-  query,
   setDoc,
-  where
 } from 'firebase/firestore';
 import {
   CheckCircle2,
@@ -143,8 +140,6 @@ export default function App() {
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedCategory, setSelectedCategory] = useState('전체');
 
-  const [selectedMenuId, setSelectedMenuId] = useState(localStorage.getItem('mgc_selected_menu_id') || '');
-
   const [remoteOrders, setRemoteOrders] = useState([]);
   const [pendingOrders, setPendingOrders] = useState({});
   const [customMenus, setCustomMenus] = useState([]);
@@ -198,9 +193,13 @@ export default function App() {
         setRemoteOrders(next);
         setPendingOrders((prev) => {
           const cleaned = { ...prev };
+          const remoteNames = new Set(next.map((order) => order.userName));
           next.forEach((order) => {
             const pending = cleaned[order.userName];
-            if (pending && String(pending.menuId) === String(order.menuId)) delete cleaned[order.userName];
+            if (pending && !pending.deleting && String(pending.menuId) === String(order.menuId)) delete cleaned[order.userName];
+          });
+          Object.keys(cleaned).forEach((name) => {
+            if (cleaned[name]?.deleting && !remoteNames.has(name)) delete cleaned[name];
           });
           return cleaned;
         });
@@ -285,24 +284,29 @@ export default function App() {
     });
 
     Object.values(pendingOrders).forEach((order) => {
-      if (!order?.userName || !order?.menuId || !menuById.has(String(order.menuId))) return;
-      const remoteForName = byName.get(order.userName);
-      const remoteIsSame = remoteForName && String(remoteForName.menuId) === String(order.menuId);
-      if (!remoteIsSame) byName.set(order.userName, { ...order, localOnly: true });
+      if (!order?.userName) return;
+      if (order.deleting || !order.menuId) {
+        byName.delete(order.userName);
+        return;
+      }
+      if (!menuById.has(String(order.menuId))) return;
+      byName.set(order.userName, { ...order, localOnly: true });
     });
-
-    if (userName && selectedMenuId && menuById.has(String(selectedMenuId))) {
-      const remoteForMe = byName.get(userName);
-      const remoteIsSame = remoteForMe && String(remoteForMe.menuId) === String(selectedMenuId);
-      if (!remoteIsSame) byName.set(userName, makeLocalOrder(userName, selectedMenuId));
-    }
 
     return Array.from(byName.values()).sort((a, b) => {
       if (a.localOnly && !b.localOnly) return 1;
       if (!a.localOnly && b.localOnly) return -1;
       return (a.updatedAt || 0) - (b.updatedAt || 0);
     });
-  }, [remoteOrders, pendingOrders, userName, selectedMenuId, menuById]);
+  }, [remoteOrders, pendingOrders, menuById]);
+
+  const selectedMenuId = useMemo(() => {
+    if (!userName) return '';
+    const pending = pendingOrders[userName];
+    if (pending) return pending.deleting ? '' : String(pending.menuId || '');
+    const remote = liveOrders.find((order) => order.userName === userName);
+    return remote ? String(remote.menuId || '') : '';
+  }, [userName, pendingOrders, liveOrders]);
 
   const aggregatedData = useMemo(() => {
     const byMenu = new Map();
@@ -345,39 +349,27 @@ export default function App() {
   }, [liveOrders, menuById]);
 
   useEffect(() => {
-    if (!userName || !selectedMenuId || !authReady || !authUser) return;
-    syncMyOrder(selectedMenuId, userName);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authReady, authUser, userName]);
-
-  const cleanupDuplicateOrderDocs = async (name, keepDocId) => {
-    const sameNameQuery = query(collection(db, ...dataRoot, 'userOrders'), where('userName', '==', name));
-    const snapshot = await getDocs(sameNameQuery);
-    const deletes = [];
-    snapshot.forEach((snap) => {
-      if (snap.id !== keepDocId) deletes.push(deleteDoc(snap.ref));
+    if (!authUser) return;
+    Object.values(pendingOrders).forEach((order) => {
+      if (!order?.userName) return;
+      syncOrderForName(order.userName, order.menuId || '', { silent: true });
     });
-    await Promise.all(deletes);
-  };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authUser]);
 
-  const syncMyOrder = async (menuId, name = userName) => {
+  const syncOrderForName = async (name, menuId, options = {}) => {
     const trimmedName = String(name || '').trim();
+    const normalizedMenuId = menuId ? String(menuId) : '';
     if (!trimmedName) return;
 
     localStorage.setItem('mgc_user_name', trimmedName);
 
-    if (menuId) {
-      localStorage.setItem('mgc_selected_menu_id', String(menuId));
-    } else {
-      localStorage.removeItem('mgc_selected_menu_id');
-    }
-
-    setPendingOrders((prev) => {
-      const next = { ...prev };
-      if (menuId) next[trimmedName] = makeLocalOrder(trimmedName, menuId);
-      else delete next[trimmedName];
-      return next;
-    });
+    setPendingOrders((prev) => ({
+      ...prev,
+      [trimmedName]: normalizedMenuId
+        ? makeLocalOrder(trimmedName, normalizedMenuId)
+        : { id: safeDocId(trimmedName), userName: trimmedName, menuId: '', qty: 0, updatedAt: Date.now(), localOnly: true, deleting: true }
+    }));
 
     if (!authUser) {
       setSyncStatus('로그인 대기 중');
@@ -388,40 +380,34 @@ export default function App() {
     const orderRef = doc(db, ...dataRoot, 'userOrders', orderId);
 
     try {
-      if (!menuId) {
+      if (!normalizedMenuId) {
         await deleteDoc(orderRef);
-        await cleanupDuplicateOrderDocs(trimmedName, orderId);
       } else {
         await setDoc(orderRef, {
           userName: trimmedName,
-          menuId: String(menuId),
+          menuId: normalizedMenuId,
           qty: 1,
-          choices: { [String(menuId)]: 1 },
+          choices: { [normalizedMenuId]: 1 },
           updatedAt: Date.now()
         }, { merge: false });
-        await cleanupDuplicateOrderDocs(trimmedName, orderId);
       }
+
       setSyncStatus('실시간 동기화 중');
     } catch (error) {
       console.error('Order sync failed:', error);
       setSyncStatus('주문 저장 오류');
-      toastMessage('주문 저장 권한 또는 Firestore 규칙을 확인해주세요.');
+      if (!options.silent) toastMessage('주문 저장 권한 또는 Firestore 규칙을 확인해주세요.');
     }
   };
 
-  const handleNameSelect = async (event) => {
+  const handleNameSelect = (event) => {
     const name = event.target.value;
     if (!name) return;
 
     setUserName(name);
     setIsEditingName(false);
     localStorage.setItem('mgc_user_name', name);
-
-    if (selectedMenuId) {
-      await syncMyOrder(selectedMenuId, name);
-    }
-
-    toastMessage(`${name}님으로 설정되었습니다.`);
+    toastMessage(`${name}님으로 주문자를 변경했습니다. 메뉴를 선택하면 해당 이름으로 누적됩니다.`);
   };
 
   const handleSelect = async (menuId) => {
@@ -431,15 +417,13 @@ export default function App() {
       return;
     }
 
-    setSelectedMenuId(String(menuId));
-    await syncMyOrder(String(menuId), userName);
+    await syncOrderForName(userName, String(menuId));
     toastMessage('주문이 반영되었습니다.');
   };
 
   const handleCancel = async (event) => {
     if (event) event.stopPropagation();
-    setSelectedMenuId('');
-    await syncMyOrder('', userName);
+    await syncOrderForName(userName, '');
     toastMessage('주문이 취소되었습니다.');
   };
 
@@ -524,8 +508,7 @@ export default function App() {
     const menuId = String(menu.id);
 
     if (String(selectedMenuId) === menuId) {
-      setSelectedMenuId('');
-      await syncMyOrder('', userName);
+      await syncOrderForName(userName, '');
     }
 
     try {

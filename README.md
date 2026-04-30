@@ -66,3 +66,18 @@ service cloud.firestore {
 4. Vercel 환경변수 `VITE_FIREBASE_CONFIG`가 실제 Firebase 웹앱 설정 JSON인지 확인
 
 이번 버전은 이전 배포본의 `choices` 저장 형식과 새 배포본의 `menuId` 저장 형식을 모두 읽도록 수정되어, 서로 다른 버전을 사용 중인 주문도 함께 누적 표시됩니다.
+
+
+## v1.9.0 주문 누적 방식 수정
+
+- 주문 문서는 사용자 UID가 아니라 주문자 성명 기준으로 저장됩니다.
+- 한 브라우저에서 이름을 바꿔도 이전 사람의 메뉴가 새 이름으로 자동 복사되지 않습니다.
+- 이름을 선택한 뒤 메뉴를 누르면 해당 이름의 주문으로 저장됩니다.
+- 같은 브라우저에서 A 선생님 주문 후 B 선생님 이름으로 변경하여 대리 주문해도 주문 현황에 A, B가 각각 누적됩니다.
+- 다른 브라우저/다른 기기에서 들어온 주문도 Firestore `userOrders` 컬렉션을 통해 실시간 누적됩니다.
+
+### Firebase 필수 설정
+
+1. Authentication > Sign-in method에서 Anonymous 로그인을 활성화합니다.
+2. Firestore Database를 생성합니다.
+3. `firestore.rules` 내용을 Firebase Console > Firestore Rules에 반영하고 게시합니다.

@@ -7,8 +7,11 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDocs,
   onSnapshot,
-  setDoc
+  query,
+  setDoc,
+  where
 } from 'firebase/firestore';
 import {
   CheckCircle2,
@@ -92,6 +95,32 @@ function formatWon(value) {
   return `${Number(value || 0).toLocaleString()}원`;
 }
 
+function extractOrderFromSnapshot(snap) {
+  const data = snap.data();
+  if (!data || !data.userName) return null;
+
+  let menuId = data.menuId ? String(data.menuId) : '';
+  let qty = Number(data.qty || 0);
+
+  if (!menuId && data.choices && typeof data.choices === 'object') {
+    const picked = Object.entries(data.choices).find(([, value]) => Number(value || 0) > 0);
+    if (picked) {
+      menuId = String(picked[0]);
+      qty = Number(picked[1] || 1);
+    }
+  }
+
+  if (!menuId || qty <= 0) return null;
+
+  return {
+    id: snap.id,
+    userName: data.userName,
+    menuId,
+    qty,
+    updatedAt: Number(data.updatedAt || 0)
+  };
+}
+
 function makeLocalOrder(userName, menuId) {
   return {
     id: safeDocId(userName || 'local'),
@@ -117,6 +146,7 @@ export default function App() {
   const [selectedMenuId, setSelectedMenuId] = useState(localStorage.getItem('mgc_selected_menu_id') || '');
 
   const [remoteOrders, setRemoteOrders] = useState([]);
+  const [pendingOrders, setPendingOrders] = useState({});
   const [customMenus, setCustomMenus] = useState([]);
   const [deletedMenuIds, setDeletedMenuIds] = useState([]);
 
@@ -161,18 +191,19 @@ export default function App() {
       (snapshot) => {
         const next = [];
         snapshot.forEach((snap) => {
-          const data = snap.data();
-          if (!data || !data.userName) return;
-          next.push({
-            id: snap.id,
-            userName: data.userName,
-            menuId: data.menuId ? String(data.menuId) : '',
-            qty: Number(data.qty || 0),
-            updatedAt: Number(data.updatedAt || 0)
-          });
+          const parsed = extractOrderFromSnapshot(snap);
+          if (parsed) next.push(parsed);
         });
         next.sort((a, b) => (a.updatedAt || 0) - (b.updatedAt || 0));
         setRemoteOrders(next);
+        setPendingOrders((prev) => {
+          const cleaned = { ...prev };
+          next.forEach((order) => {
+            const pending = cleaned[order.userName];
+            if (pending && String(pending.menuId) === String(order.menuId)) delete cleaned[order.userName];
+          });
+          return cleaned;
+        });
         setSyncStatus('실시간 동기화 중');
       },
       (error) => {
@@ -247,15 +278,23 @@ export default function App() {
 
     remoteOrders.forEach((order) => {
       if (!order.userName || !order.menuId || !menuById.has(String(order.menuId))) return;
-      byName.set(order.userName, { ...order, localOnly: false });
+      const previous = byName.get(order.userName);
+      if (!previous || Number(order.updatedAt || 0) >= Number(previous.updatedAt || 0)) {
+        byName.set(order.userName, { ...order, localOnly: false });
+      }
+    });
+
+    Object.values(pendingOrders).forEach((order) => {
+      if (!order?.userName || !order?.menuId || !menuById.has(String(order.menuId))) return;
+      const remoteForName = byName.get(order.userName);
+      const remoteIsSame = remoteForName && String(remoteForName.menuId) === String(order.menuId);
+      if (!remoteIsSame) byName.set(order.userName, { ...order, localOnly: true });
     });
 
     if (userName && selectedMenuId && menuById.has(String(selectedMenuId))) {
       const remoteForMe = byName.get(userName);
       const remoteIsSame = remoteForMe && String(remoteForMe.menuId) === String(selectedMenuId);
-      if (!remoteIsSame) {
-        byName.set(userName, makeLocalOrder(userName, selectedMenuId));
-      }
+      if (!remoteIsSame) byName.set(userName, makeLocalOrder(userName, selectedMenuId));
     }
 
     return Array.from(byName.values()).sort((a, b) => {
@@ -263,7 +302,7 @@ export default function App() {
       if (!a.localOnly && b.localOnly) return -1;
       return (a.updatedAt || 0) - (b.updatedAt || 0);
     });
-  }, [remoteOrders, userName, selectedMenuId, menuById]);
+  }, [remoteOrders, pendingOrders, userName, selectedMenuId, menuById]);
 
   const aggregatedData = useMemo(() => {
     const byMenu = new Map();
@@ -311,6 +350,16 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [authReady, authUser, userName]);
 
+  const cleanupDuplicateOrderDocs = async (name, keepDocId) => {
+    const sameNameQuery = query(collection(db, ...dataRoot, 'userOrders'), where('userName', '==', name));
+    const snapshot = await getDocs(sameNameQuery);
+    const deletes = [];
+    snapshot.forEach((snap) => {
+      if (snap.id !== keepDocId) deletes.push(deleteDoc(snap.ref));
+    });
+    await Promise.all(deletes);
+  };
+
   const syncMyOrder = async (menuId, name = userName) => {
     const trimmedName = String(name || '').trim();
     if (!trimmedName) return;
@@ -323,6 +372,13 @@ export default function App() {
       localStorage.removeItem('mgc_selected_menu_id');
     }
 
+    setPendingOrders((prev) => {
+      const next = { ...prev };
+      if (menuId) next[trimmedName] = makeLocalOrder(trimmedName, menuId);
+      else delete next[trimmedName];
+      return next;
+    });
+
     if (!authUser) {
       setSyncStatus('로그인 대기 중');
       return;
@@ -334,19 +390,22 @@ export default function App() {
     try {
       if (!menuId) {
         await deleteDoc(orderRef);
+        await cleanupDuplicateOrderDocs(trimmedName, orderId);
       } else {
         await setDoc(orderRef, {
           userName: trimmedName,
           menuId: String(menuId),
           qty: 1,
+          choices: { [String(menuId)]: 1 },
           updatedAt: Date.now()
-        }, { merge: true });
+        }, { merge: false });
+        await cleanupDuplicateOrderDocs(trimmedName, orderId);
       }
       setSyncStatus('실시간 동기화 중');
     } catch (error) {
       console.error('Order sync failed:', error);
       setSyncStatus('주문 저장 오류');
-      toastMessage('주문 저장 권한 또는 Firebase 설정을 확인해주세요.');
+      toastMessage('주문 저장 권한 또는 Firestore 규칙을 확인해주세요.');
     }
   };
 

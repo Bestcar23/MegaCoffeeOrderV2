@@ -55,3 +55,14 @@ service cloud.firestore {
 
 `Cannot find module 'tailwindcss'` 오류가 발생하지 않도록 `tailwindcss`, `postcss`, `autoprefixer`를 devDependencies에 추가했습니다.
 
+
+## 🔧 실시간 주문 누적 점검
+
+여러 사람의 주문이 상단 실시간 주문 현황에 누적되지 않으면 Firebase Console에서 아래 항목을 확인하세요.
+
+1. Authentication → Sign-in method → Anonymous 사용 설정
+2. Firestore Database 생성 여부 확인
+3. Firestore Rules에 `firestore.rules` 내용을 반영
+4. Vercel 환경변수 `VITE_FIREBASE_CONFIG`가 실제 Firebase 웹앱 설정 JSON인지 확인
+
+이번 버전은 이전 배포본의 `choices` 저장 형식과 새 배포본의 `menuId` 저장 형식을 모두 읽도록 수정되어, 서로 다른 버전을 사용 중인 주문도 함께 누적 표시됩니다.
